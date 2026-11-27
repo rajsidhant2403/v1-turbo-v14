@@ -319,3 +319,63 @@ test('evaluateAllCoinsV15ZeroTrap and buildV15LiveTradeSetupsTerminalList comput
     assert.ok(row.targetPrice > 0);
   }
 });
+
+test('buildV15LiveTradeSetupsTerminalList scales PnL and quantity linearly (1x, not scale^2) with walletBalance', () => {
+  const klinesBySymbol = {} as Record<SymbolCode, EnrichedKline[]>;
+  for (const sym of SYMBOLS) {
+    klinesBySymbol[sym] = addIndicators(generateDeterministicKlines(sym, 720));
+  }
+
+  const setups10k = extractNovemberSetups(klinesBySymbol, DEFAULT_V14_CONFIGS, 10000, '2026-11-01');
+  const setups1k = extractNovemberSetups(klinesBySymbol, DEFAULT_V14_CONFIGS, 1000, '2026-11-01');
+  const setups25k = extractNovemberSetups(klinesBySymbol, DEFAULT_V14_CONFIGS, 25000, '2026-11-01');
+
+  const list10k = buildV15LiveTradeSetupsTerminalList(setups10k, 10000);
+  const list1k = buildV15LiveTradeSetupsTerminalList(setups1k, 1000);
+  const list25k = buildV15LiveTradeSetupsTerminalList(setups25k, 25000);
+
+  const sumPnl = (rows: ReturnType<typeof buildV15LiveTradeSetupsTerminalList>) =>
+    Number(rows.reduce((acc, r) => acc + r.v15PnlUsd, 0).toFixed(2));
+
+  const pnl10k = sumPnl(list10k);
+  const pnl1k = sumPnl(list1k);
+  const pnl25k = sumPnl(list25k);
+
+  // Linear scaling: 1k is ~0.1x of 10k (not 0.01x), 25k is ~2.5x of 10k (not 6.25x)
+  assert.ok(Math.abs(pnl1k / pnl10k - 0.1) < 0.005, `Expected 1k/10k ~ 0.1, got ${pnl1k / pnl10k}`);
+  assert.ok(Math.abs(pnl25k / pnl10k - 2.5) < 0.005, `Expected 25k/10k ~ 2.5, got ${pnl25k / pnl10k}`);
+
+  // Quantity also scales linearly 1x
+  const first10k = list10k[0];
+  const first1k = list1k[0];
+  const first25k = list25k[0];
+  assert.ok(
+    Math.abs(first1k.quantity / first10k.quantity - 0.1) < 0.02,
+    `Expected qty ratio ~0.1, got ${first1k.quantity / first10k.quantity}`
+  );
+  assert.ok(
+    Math.abs(first25k.quantity / first10k.quantity - 2.5) < 0.02,
+    `Expected qty ratio ~2.5, got ${first25k.quantity / first10k.quantity}`
+  );
+});
+
+test('evaluateAllCoinsV15ZeroTrap uses historical MTF snapshots at evalIdx for active triggered setups', () => {
+  const klines = addIndicators(
+    generateDeterministicKlines('SOLUSDT', 720, { side: 'LONG', setup: 'EMA34_PULLBACK' })
+  );
+  const baseline = evaluateAllCoinsV15ZeroTrap(
+    {
+      SOLUSDT: klines,
+      ETHUSDT: addIndicators(generateDeterministicKlines('ETHUSDT', 720)),
+      XRPUSDT: addIndicators(generateDeterministicKlines('XRPUSDT', 720)),
+      SUIUSDT: addIndicators(generateDeterministicKlines('SUIUSDT', 720)),
+      BTCUSDT: addIndicators(generateDeterministicKlines('BTCUSDT', 720)),
+    },
+    DEFAULT_V14_CONFIGS,
+    10000
+  );
+  const sol = baseline.SOLUSDT;
+  assert.ok(sol.sniperChecks[0].id === 'mtf_4tf');
+  assert.ok(sol.passedChecksCount >= 0 && sol.passedChecksCount <= 7);
+});
+

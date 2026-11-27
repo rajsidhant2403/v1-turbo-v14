@@ -68,8 +68,11 @@ export default function App() {
   const [wsTickCount, setWsTickCount] = useState<number>(0);
   const [lastWsTickIst, setLastWsTickIst] = useState<string>(() => utcToIstString(Date.now(), true));
   const wsConnectedRef = useRef<boolean>(false);
+  const isSyncingRef = useRef<boolean>(false);
 
   const syncMarketKlines = useCallback(async (silent = false) => {
+    if (isSyncingRef.current) return;
+    isSyncingRef.current = true;
     if (!silent) setIsSyncing(true);
     try {
       const nextKlines = {} as Record<SymbolCode, EnrichedKline[]>;
@@ -95,6 +98,7 @@ export default function App() {
       setIsLiveSynced(anyLive);
       setLastWsTickIst(utcToIstString(Date.now(), true));
     } finally {
+      isSyncingRef.current = false;
       if (!silent) setIsSyncing(false);
     }
   }, []);

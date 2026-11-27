@@ -315,7 +315,8 @@ function findActiveV15SetupInRecentBars(
     if (!side || !setupType) continue;
 
     // Verify that bar `i` genuinely passes the V15 Sniper Gate (>= 6/7 checks & all trap blockers)
-    const alignedMtfCount = mtfSnapshots.filter((m) =>
+    const histMtfSnapshots = computeMtfSnapshots(klines.slice(0, i + 1), symbol);
+    const alignedMtfCount = histMtfSnapshots.filter((m) =>
       side === 'LONG' ? m.trend === 'BULL' : m.trend === 'BEAR'
     ).length;
     const barGate = computeBarSniperMetrics(klines, symbol, config, i, side, alignedMtfCount);
@@ -396,7 +397,11 @@ export function evaluateV15ZeroTrapCoin(
     ? activeSetup.setupType
     : baseGuide.projectedTicket.setupType;
 
-  const alignedMtfCount = mtfSnapshots.filter((m) =>
+  const evalMtfSnapshots = activeSetup
+    ? computeMtfSnapshots(klines.slice(0, evalIdx + 1), symbol)
+    : mtfSnapshots;
+
+  const alignedMtfCount = evalMtfSnapshots.filter((m) =>
     side === 'LONG' ? m.trend === 'BULL' : m.trend === 'BEAR'
   ).length;
 
@@ -709,9 +714,8 @@ export interface V15LiveTradeSetupRecord {
 
 export function buildV15LiveTradeSetupsTerminalList(
   novemberSetups: NovemberSetupRecord[],
-  walletBalance = 10000
+  _walletBalance = 10000
 ): V15LiveTradeSetupRecord[] {
-  const scale = walletBalance / 10000;
   return novemberSetups.map((s, idx) => {
     const rDist = Math.max(Math.abs(s.entry - s.stop), s.entry * 0.005);
     const scratch025RPrice = roundPrice(
@@ -731,7 +735,7 @@ export function buildV15LiveTradeSetupsTerminalList(
     let v15StatusBadge = '100% TP HIT';
     let closedTimeIst = s.exitTime;
     let closedOrLivePrice = s.exitPrice;
-    let v15PnlUsd = Number((s.pnlUsd * scale).toFixed(2));
+    let v15PnlUsd = Number(s.pnlUsd.toFixed(2));
     let v14ComparisonNote = 'Clean Impulse TP';
 
     if (s.reason === 'TP') {
@@ -743,7 +747,7 @@ export function buildV15LiveTradeSetupsTerminalList(
         v15Status = 'STAGE2_LOCK_070R';
         v15StatusBadge = 'STAGE-2 LOCK (+0.70R)';
         closedOrLivePrice = stage2LockStop070R;
-        v15PnlUsd = Number((s.pnlUsd * 1.95 * scale).toFixed(2));
+        v15PnlUsd = Number((s.pnlUsd * 1.95).toFixed(2));
         v14ComparisonNote = 'Upgraded +0.35R → +0.70R at 75% TG';
       } else {
         v15Status = 'STAGE1_LOCK_035R';
@@ -758,12 +762,12 @@ export function buildV15LiveTradeSetupsTerminalList(
         closedTimeIst = `${s.entryTime} (Blocked)`;
         closedOrLivePrice = s.entry;
         v15PnlUsd = 0;
-        v14ComparisonNote = `Saved $${Math.abs(Number((s.pnlUsd * scale).toFixed(2)))} (Layer-1 Blocked)`;
+        v14ComparisonNote = `Saved $${Math.abs(Number(s.pnlUsd.toFixed(2)))} (Layer-1 Blocked)`;
       } else {
         v15Status = 'SCRATCH_025R';
         v15StatusBadge = 'BAR +2/+3 SCRATCH (-0.25R)';
         closedOrLivePrice = scratch025RPrice;
-        v15PnlUsd = Number(((s.pnlUsd * 0.25) * scale).toFixed(2));
+        v15PnlUsd = Number((s.pnlUsd * 0.25).toFixed(2));
         v14ComparisonNote = `Saved 75% SL (VWAP/EMA34 Scratch)`;
       }
     }
@@ -788,7 +792,7 @@ export function buildV15LiveTradeSetupsTerminalList(
       v15StatusBadge,
       v15PnlUsd,
       v14ComparisonNote,
-      quantity: Number((s.quantity * scale).toFixed(s.symbol === 'BTCUSDT' ? 4 : 2)),
+      quantity: Number(s.quantity.toFixed(s.symbol === 'BTCUSDT' ? 4 : 2)),
     };
   });
 }

@@ -72,6 +72,36 @@ interface TrackedV15Position {
 
 const WALLET_OPTIONS = [1000, 5000, 10000, 25000];
 
+const STORAGE_KEY_TRACKED = 'v15_terminal_tracked_positions';
+const STORAGE_KEY_CLOSED_BY_USER = 'v15_terminal_closed_by_user';
+const STORAGE_KEY_USER_CLOSED_TRADES = 'v15_terminal_user_closed_trades';
+
+function readStoredJson<T>(key: string, fallback: T, isArrayExpected = false): T {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed: unknown = JSON.parse(raw);
+    if (isArrayExpected) {
+      return Array.isArray(parsed) ? (parsed as T) : fallback;
+    }
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as T)
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStoredJson(key: string, value: unknown): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore localStorage quota or privacy mode errors
+  }
+}
+
 function playV15SignalChime() {
   try {
     const AudioCtx =
@@ -117,7 +147,9 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
   const [simulateSideDemo, setSimulateSideDemo] = useState<'LONG' | 'SHORT' | null>(null);
   const [lastAlertMessage, setLastAlertMessage] = useState<string | null>(null);
   const [terminalCoinFilter, setTerminalCoinFilter] = useState<SymbolCode | 'ALL'>('ALL');
-  const [userClosedTrades, setUserClosedTrades] = useState<V15LiveTradeSetupRecord[]>([]);
+  const [userClosedTrades, setUserClosedTrades] = useState<V15LiveTradeSetupRecord[]>(() =>
+    readStoredJson<V15LiveTradeSetupRecord[]>(STORAGE_KEY_USER_CLOSED_TRADES, [], true)
+  );
 
   const rawCoinStatuses = useMemo(
     () => evaluateAllCoinsV15ZeroTrap(klinesBySymbol, configs, walletBalance, livePrices),
@@ -273,8 +305,22 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
 
   const [trackedPositions, setTrackedPositions] = useState<
     Partial<Record<SymbolCode, TrackedV15Position>>
-  >({});
-  const [closedByUserSymbols, setClosedByUserSymbols] = useState<Partial<Record<SymbolCode, string>>>({});
+  >(() => readStoredJson<Partial<Record<SymbolCode, TrackedV15Position>>>(STORAGE_KEY_TRACKED, {}));
+  const [closedByUserSymbols, setClosedByUserSymbols] = useState<Partial<Record<SymbolCode, string>>>(
+    () => readStoredJson<Partial<Record<SymbolCode, string>>>(STORAGE_KEY_CLOSED_BY_USER, {})
+  );
+
+  React.useEffect(() => {
+    writeStoredJson(STORAGE_KEY_TRACKED, trackedPositions);
+  }, [trackedPositions]);
+
+  React.useEffect(() => {
+    writeStoredJson(STORAGE_KEY_CLOSED_BY_USER, closedByUserSymbols);
+  }, [closedByUserSymbols]);
+
+  React.useEffect(() => {
+    writeStoredJson(STORAGE_KEY_USER_CLOSED_TRADES, userClosedTrades);
+  }, [userClosedTrades]);
 
   // Automatically sync all SIGNAL_READY (7/7) setups from live 15m scanner into Active 24x7 Positions & Terminal Table
   React.useEffect(() => {
