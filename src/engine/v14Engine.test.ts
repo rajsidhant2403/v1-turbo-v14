@@ -30,6 +30,12 @@ import {
   evaluateAllCoinsV15ZeroTrap,
   buildV15LiveTradeSetupsTerminalList,
 } from './v15ZeroTrapEngine';
+import {
+  validateTelegramAlertPayload,
+  formatTelegramAlertMessage,
+  isValidTelegramBotToken,
+  isValidTelegramChatId,
+} from './telegramFormatter';
 
 test('ewmMean matches pandas ewm(alpha=..., adjust=False).mean()', () => {
   const input = [10, 12, 15, 14, 18];
@@ -378,4 +384,169 @@ test('evaluateAllCoinsV15ZeroTrap uses historical MTF snapshots at evalIdx for a
   assert.ok(sol.sniperChecks[0].id === 'mtf_4tf');
   assert.ok(sol.passedChecksCount >= 0 && sol.passedChecksCount <= 7);
 });
+
+test('threeMonthBacktest reconciles monthly blockedTraps and dynamic roiPct across capital presets', () => {
+  const report5k = runThreeMonthDualStrategyBacktest(5000);
+  const totalBlockedFromMonths = report5k.monthlyBreakdown.reduce(
+    (sum, m) => sum + m.v15.blockedTraps,
+    0
+  );
+  assert.equal(totalBlockedFromMonths, report5k.v15Summary.blockedBySniperGate);
+  for (const m of report5k.monthlyBreakdown) {
+    assert.equal(m.v15.executedTrades + m.v15.blockedTraps, m.v14.trades);
+  }
+  assert.equal(
+    report5k.v14Summary.roiPct,
+    Number(((report5k.v14Summary.netProfitUsd / 5000) * 100).toFixed(1))
+  );
+  assert.equal(
+    report5k.v15Summary.roiPct,
+    Number(((report5k.v15Summary.netProfitUsd / 5000) * 100).toFixed(1))
+  );
+});
+
+test('analyzeSetupEntryToExit computes dynamic midwayMetrics and V15 terminal ledger supports MANUAL_CLOSE', () => {
+  const klinesBySymbol = {} as Record<SymbolCode, EnrichedKline[]>;
+  for (const sym of SYMBOLS) {
+    klinesBySymbol[sym] = addIndicators(generateDeterministicKlines(sym, 720));
+  }
+  const novSetups = extractNovemberSetups(klinesBySymbol, DEFAULT_V14_CONFIGS, 10000, '2026-11-01');
+  const barMatchedAnalyses = SYMBOLS.map((sym, idx) => {
+    const df = klinesBySymbol[sym];
+    const entryIdx = 580 + idx * 10;
+    const exitIdx = entryIdx + 8 + idx;
+    const entryBar = df[entryIdx];
+    const exitBar = df[exitIdx];
+    return analyzeSetupEntryToExit(
+      {
+        ...novSetups[0],
+        symbol: sym,
+        entryTime: utcToIstString(entryBar.timeIso),
+        exitTime: utcToIstString(exitBar.timeIso),
+        entry: entryBar.close,
+        exitPrice: exitBar.close,
+        target: entryBar.close * 1.02,
+        stop: entryBar.close * 0.99,
+        reason: 'TP',
+      },
+      df
+    );
+  });
+  const distinctVolSpike = new Set(barMatchedAnalyses.map((a) => a.midwayMetrics.maxVolSpike));
+  const distinctPeakAdx = new Set(barMatchedAnalyses.map((a) => a.midwayMetrics.peakAdx));
+  assert.ok(
+    distinctVolSpike.size >= 4 && distinctPeakAdx.size >= 4,
+    `Expected dynamic maxVolSpike and peakAdx across real bar slices, got ${distinctVolSpike.size} and ${distinctPeakAdx.size}`
+  );
+
+  // Verify forming-bar target exit prevents evaluateAllCoinsV15ZeroTrap from leaving an exited setup open
+  const solKlines = addIndicators(
+    generateDeterministicKlines('SOLUSDT', 720, { side: 'LONG', setup: 'EMA34_PULLBACK' })
+  );
+  const preExit = evaluateAllCoinsV15ZeroTrap(
+    { ...klinesBySymbol, SOLUSDT: solKlines },
+    DEFAULT_V14_CONFIGS,
+    10000
+  ).SOLUSDT;
+
+  const modifiedSol = solKlines.map((bar, idx) =>
+    idx === solKlines.length - 1
+      ? {
+          ...bar,
+          high: Math.max(bar.high, preExit.ladder.fullTargetPrice * 1.05),
+          low: Math.min(bar.low, preExit.ladder.hardStop100RPrice * 0.95),
+        }
+      : bar
+  );
+  const postExit = evaluateAllCoinsV15ZeroTrap(
+    { ...klinesBySymbol, SOLUSDT: modifiedSol },
+    DEFAULT_V14_CONFIGS,
+    10000
+  ).SOLUSDT;
+  // If preExit was an earlier bar active setup, exiting on the forming bar must drop closedBarIst back to the latest closed bar
+  assert.equal(postExit.closedBarIst, utcToIstString(modifiedSol[modifiedSol.length - 2].timeIso));
+});
+
+test('telegramFormatter validates tokens/chatIds/payloads and safely formats HTML alerts', () => {
+  assert.equal(isValidTelegramBotToken('123456789:AAH_valid_Token_1234567890abcd'), true);
+  assert.equal(isValidTelegramBotToken('../evil/path'), false);
+  assert.equal(isValidTelegramChatId('-1001234567890'), true);
+  assert.equal(isValidTelegramChatId('@my_v15_alerts'), true);
+  assert.equal(isValidTelegramChatId('bad chat id'), false);
+
+  const invalidSymbol = validateTelegramAlertPayload({
+    eventType: 'SIGNAL_READY',
+    symbol: 'DOGEUSDT',
+    side: 'LONG',
+    entry: 1,
+    hardStop: 0.9,
+    target: 1.2,
+  });
+  assert.equal(invalidSymbol.ok, false);
+
+  const validSignal = validateTelegramAlertPayload({
+    eventType: 'SIGNAL_READY',
+    symbol: 'SOLUSDT',
+    side: 'LONG',
+    setupType: '1H_SR_EMA55',
+    convictionGrade: 'A+ <script>alert(1)</script>',
+    entry: 92.28,
+    scratch025R: 92.05,
+    hardStop: 91.36,
+    stage1Trig: 93.04,
+    stage1Stop: 92.6,
+    stage2Trig: 93.42,
+    stage2Stop: 92.92,
+    target: 93.8,
+    quantity: 457.75,
+    leverageUsed: 4.22,
+    riskUsd: 650,
+    passedChecks: 7,
+    totalChecks: 7,
+    closedBarIst: '2026-12-03 21:45 IST',
+    dedupeKey: 'SOLUSDT-2026-12-03 21:45 IST-92.28',
+  });
+  assert.equal(validSignal.ok, true);
+  if (validSignal.ok) {
+    const msg = formatTelegramAlertMessage(validSignal.data);
+    assert.ok(msg.includes('V15 SETUP READY: SOLUSD LONG'));
+    assert.ok(msg.includes('$92.28'));
+    assert.ok(msg.includes('$93.80'));
+    assert.ok(!msg.includes('<script>'));
+    assert.ok(msg.includes('&lt;script&gt;'));
+  }
+
+  const validClose = validateTelegramAlertPayload({
+    eventType: 'TRADE_CLOSED',
+    symbol: 'XRPUSDT',
+    side: 'SHORT',
+    setupType: '15M_SR_EMA34',
+    entry: 1.2742,
+    hardStop: 1.288,
+    target: 1.251,
+    exitPrice: 1.251,
+    exitReason: '100% TP HIT',
+    pnlUsd: 890.5,
+    closedBarIst: '2026-12-03 22:00 IST',
+  });
+  assert.equal(validClose.ok, true);
+  if (validClose.ok) {
+    const closeMsg = formatTelegramAlertMessage(validClose.data);
+    assert.ok(closeMsg.includes('V15 TRADE CLOSED: XRPUSD SHORT'));
+    assert.ok(closeMsg.includes('+$890.50'));
+    assert.ok(closeMsg.includes('$1.2510'));
+  }
+
+  const validTest = validateTelegramAlertPayload({
+    eventType: 'TEST',
+    closedBarIst: '2026-12-03 22:05 IST',
+  });
+  assert.equal(validTest.ok, true);
+  if (validTest.ok) {
+    const testMsg = formatTelegramAlertMessage(validTest.data);
+    assert.ok(testMsg.includes('Telegram Connected'));
+  }
+});
+
+
 

@@ -336,19 +336,57 @@ function findActiveV15SetupInRecentBars(
       setupType,
     });
 
-    // Walk forward from i + 1 to closedIdx to check if still open
+    const rDist = Math.max(Math.abs(entry - struct.stop), entry * 0.005);
+    const targetDist = Math.abs(struct.target - entry);
+    const stage1Trig = side === 'LONG' ? entry + 0.5 * targetDist : entry - 0.5 * targetDist;
+    const stage1Stop = side === 'LONG' ? entry + 0.35 * rDist : entry - 0.35 * rDist;
+    const stage2Trig = side === 'LONG' ? entry + 0.75 * targetDist : entry - 0.75 * targetDist;
+    const stage2Stop = side === 'LONG' ? entry + 0.7 * rDist : entry - 0.7 * rDist;
+
+    // Walk forward from i + 1 through latest bar (including forming candle) to check if still open
     let hitExit = false;
-    for (let j = i + 1; j <= closedIdx; j++) {
+    let stage1Armed = false;
+    let stage2Armed = false;
+    const endWalkIdx = Math.min(klines.length - 1, closedIdx + 1);
+    for (let j = i + 1; j <= endWalkIdx; j++) {
       const b = klines[j];
       if (side === 'LONG') {
-        if (b.low <= struct.stop || b.high >= struct.target) {
+        if (b.high >= struct.target || b.low <= struct.stop) {
           hitExit = true;
           break;
         }
-      } else {
-        if (b.high >= struct.stop || b.low <= struct.target) {
+        if (stage2Armed && b.low <= stage2Stop) {
           hitExit = true;
           break;
+        }
+        if (stage1Armed && b.low <= stage1Stop) {
+          hitExit = true;
+          break;
+        }
+        if (b.high >= stage2Trig) {
+          stage2Armed = true;
+          stage1Armed = true;
+        } else if (b.high >= stage1Trig) {
+          stage1Armed = true;
+        }
+      } else {
+        if (b.low <= struct.target || b.high >= struct.stop) {
+          hitExit = true;
+          break;
+        }
+        if (stage2Armed && b.high >= stage2Stop) {
+          hitExit = true;
+          break;
+        }
+        if (stage1Armed && b.high >= stage1Stop) {
+          hitExit = true;
+          break;
+        }
+        if (b.low <= stage2Trig) {
+          stage2Armed = true;
+          stage1Armed = true;
+        } else if (b.low <= stage1Trig) {
+          stage1Armed = true;
         }
       }
     }
@@ -522,7 +560,7 @@ export function evaluateV15ZeroTrapCoin(
   const maxNotional = walletBalance * 10;
   const rawNotional = rawQty * entry;
   const cappedNotional = Math.min(rawNotional, maxNotional);
-  const quantity = Number((cappedNotional / entry).toFixed(symbol === 'BTCUSDT' ? 4 : 2));
+  const quantity = Number((cappedNotional / entry).toFixed(4));
   const notionalUsd = Number((quantity * entry).toFixed(2));
   const leverageUsed = Number((notionalUsd / walletBalance).toFixed(2));
 
@@ -686,6 +724,7 @@ export type V15TerminalTradeStatus =
   | 'STAGE2_LOCK_070R'
   | 'STAGE1_LOCK_035R'
   | 'SCRATCH_025R'
+  | 'MANUAL_CLOSE'
   | 'TRAP_BLOCKED'
   | 'FULL_SL';
 
@@ -792,7 +831,7 @@ export function buildV15LiveTradeSetupsTerminalList(
       v15StatusBadge,
       v15PnlUsd,
       v14ComparisonNote,
-      quantity: Number(s.quantity.toFixed(s.symbol === 'BTCUSDT' ? 4 : 2)),
+      quantity: Number(s.quantity.toFixed(4)),
     };
   });
 }

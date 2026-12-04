@@ -14,6 +14,7 @@ import {
   Wifi,
   Clock,
   Download,
+  Send,
 } from 'lucide-react';
 import {
   SYMBOLS,
@@ -32,6 +33,7 @@ import {
   buildV15LiveTradeSetupsTerminalList,
   V15LiveTradeSetupRecord,
 } from '../engine/v15ZeroTrapEngine';
+import type { TelegramAlertPayload } from '../engine/telegramFormatter';
 import { KlineChart } from './KlineChart';
 
 interface V15LiveScannerTerminalProps {
@@ -68,6 +70,8 @@ interface TrackedV15Position {
   openedAtIst: string;
   stage1Armed?: boolean;
   stage2Armed?: boolean;
+  setupKey?: string;
+  isDemo?: boolean;
 }
 
 const WALLET_OPTIONS = [1000, 5000, 10000, 25000];
@@ -75,6 +79,8 @@ const WALLET_OPTIONS = [1000, 5000, 10000, 25000];
 const STORAGE_KEY_TRACKED = 'v15_terminal_tracked_positions';
 const STORAGE_KEY_CLOSED_BY_USER = 'v15_terminal_closed_by_user';
 const STORAGE_KEY_USER_CLOSED_TRADES = 'v15_terminal_user_closed_trades';
+const STORAGE_KEY_TELEGRAM_ENABLED = 'v15_terminal_telegram_enabled';
+const STORAGE_KEY_TELEGRAM_SENT_KEYS = 'v15_terminal_telegram_sent_keys';
 
 function readStoredJson<T>(key: string, fallback: T, isArrayExpected = false): T {
   try {
@@ -151,6 +157,155 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
     readStoredJson<V15LiveTradeSetupRecord[]>(STORAGE_KEY_USER_CLOSED_TRADES, [], true)
   );
 
+  const [trackedPositions, setTrackedPositions] = useState<
+    Partial<Record<SymbolCode, TrackedV15Position>>
+  >(() => readStoredJson<Partial<Record<SymbolCode, TrackedV15Position>>>(STORAGE_KEY_TRACKED, {}));
+  const [closedByUserSymbols, setClosedByUserSymbols] = useState<Partial<Record<SymbolCode, string>>>(
+    () => readStoredJson<Partial<Record<SymbolCode, string>>>(STORAGE_KEY_CLOSED_BY_USER, {})
+  );
+  const [telegramEnabled, setTelegramEnabled] = useState<boolean>(() => {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY_TELEGRAM_ENABLED);
+      return raw === null ? true : raw === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [telegramConfigured, setTelegramConfigured] = useState<boolean | null>(null);
+  const [telegramTesting, setTelegramTesting] = useState<boolean>(false);
+  const [telegramFeedback, setTelegramFeedback] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
+
+  const alertedSignalKeysRef = React.useRef<Set<string>>(new Set());
+  const sentTelegramKeysRef = React.useRef<Set<string>>(
+    new Set(readStoredJson<string[]>(STORAGE_KEY_TELEGRAM_SENT_KEYS, [], true))
+  );
+
+  React.useEffect(() => {
+    let cancelled = false;
+    fetch('/api/telegram/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { configured?: boolean } | null) => {
+        if (!cancelled && data && typeof data.configured === 'boolean') {
+          setTelegramConfigured(data.configured);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTelegramConfigured(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const persistTelegramSentKey = useCallback((key: string) => {
+    sentTelegramKeysRef.current.add(key);
+    const trimmed = Array.from(sentTelegramKeysRef.current).slice(-100);
+    sentTelegramKeysRef.current = new Set(trimmed);
+    writeStoredJson(STORAGE_KEY_TELEGRAM_SENT_KEYS, trimmed);
+  }, []);
+
+  const sendTelegramAlert = useCallback(
+    async (
+      payload: TelegramAlertPayload,
+      options?: { showFeedback?: boolean }
+    ): Promise<{ ok: boolean; message?: string }> => {
+      try {
+        const res = await fetch('/api/telegram/send-alert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          code?: string;
+          message?: string;
+          deduplicated?: boolean;
+        } | null;
+
+        if (res.ok && data?.ok) {
+          setTelegramConfigured(true);
+          if (options?.showFeedback) {
+            setTelegramFeedback({
+              ok: true,
+              text: 'Telegram Test Alert Sent! Apna Telegram chat/channel check karein — live 7/7 setups aur exits ab auto-send honge.',
+            });
+          }
+          return { ok: true };
+        }
+
+        if (data?.code === 'not_configured') {
+          setTelegramConfigured(false);
+        }
+        const errMsg =
+          data?.message ||
+          'Telegram alert nahi bheja ja saka. Settings -> Secrets me TELEGRAM_BOT_TOKEN aur TELEGRAM_CHAT_ID check karein.';
+        if (options?.showFeedback) {
+          setTelegramFeedback({ ok: false, text: errMsg });
+        }
+        return { ok: false, message: errMsg };
+      } catch {
+        const errMsg = 'Telegram server se connect nahi ho paya.';
+        if (options?.showFeedback) {
+          setTelegramFeedback({ ok: false, text: errMsg });
+        }
+        return { ok: false, message: errMsg };
+      }
+    },
+    []
+  );
+
+  const handleTestTelegram = useCallback(async () => {
+    setTelegramTesting(true);
+    try {
+      const statusRes = await fetch('/api/telegram/status').catch(() => null);
+      const statusJson = statusRes && statusRes.ok
+        ? ((await statusRes.json().catch(() => null)) as { configured?: boolean } | null)
+        : null;
+      const isConfigured = Boolean(statusJson?.configured);
+      setTelegramConfigured(isConfigured);
+
+      if (!isConfigured) {
+        setTelegramFeedback({
+          ok: false,
+          text: 'Telegram Bot abhi configure nahi hai. Settings -> Secrets me TELEGRAM_BOT_TOKEN (BotFather token) aur TELEGRAM_CHAT_ID add karein, phir Test Telegram dabayein.',
+        });
+        return;
+      }
+
+      await sendTelegramAlert(
+        {
+          eventType: 'TEST',
+          closedBarIst: utcToIstString(Date.now(), true),
+        },
+        { showFeedback: true }
+      );
+    } finally {
+      setTelegramTesting(false);
+    }
+  }, [sendTelegramAlert]);
+
+  React.useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY_TELEGRAM_ENABLED, String(telegramEnabled));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [telegramEnabled]);
+
+  React.useEffect(() => {
+    writeStoredJson(STORAGE_KEY_TRACKED, trackedPositions);
+  }, [trackedPositions]);
+
+  React.useEffect(() => {
+    writeStoredJson(STORAGE_KEY_CLOSED_BY_USER, closedByUserSymbols);
+  }, [closedByUserSymbols]);
+
+  React.useEffect(() => {
+    writeStoredJson(STORAGE_KEY_USER_CLOSED_TRADES, userClosedTrades);
+  }, [userClosedTrades]);
+
   const rawCoinStatuses = useMemo(
     () => evaluateAllCoinsV15ZeroTrap(klinesBySymbol, configs, walletBalance, livePrices),
     [klinesBySymbol, configs, walletBalance, livePrices]
@@ -164,21 +319,42 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
     if (target) {
       const dec = selectedSymbol === 'XRPUSDT' || selectedSymbol === 'SUIUSDT' ? 4 : 2;
       const roundP = (v: number) => Number(v.toFixed(dec));
-      const entry = target.livePrice;
-      const rDist = Math.max(Math.abs(target.ladder.entry - target.ladder.hardStop100RPrice), entry * 0.01);
-      const targetDist = rDist * 1.65;
+      const existingDemo = trackedPositions[selectedSymbol];
+      const useFrozenDemo =
+        existingDemo && existingDemo.isDemo && existingDemo.side === simulateSideDemo;
+      const entry = useFrozenDemo ? existingDemo.entry : target.livePrice;
+      const rDist = useFrozenDemo
+        ? Math.max(Math.abs(existingDemo.entry - existingDemo.hardStop), entry * 0.005)
+        : Math.max(Math.abs(target.ladder.entry - target.ladder.hardStop100RPrice), entry * 0.01);
+      const targetDist = useFrozenDemo
+        ? Math.abs(existingDemo.target - existingDemo.entry)
+        : rDist * 1.65;
       const isLong = simulateSideDemo === 'LONG';
 
-      const hardStop100RPrice = roundP(isLong ? entry - rDist : entry + rDist);
-      const scratch025RPrice = roundP(isLong ? entry - 0.25 * rDist : entry + 0.25 * rDist);
-      const stage1LockTrig50Pct = roundP(isLong ? entry + 0.5 * targetDist : entry - 0.5 * targetDist);
-      const stage1LockStop035R = roundP(isLong ? entry + 0.35 * rDist : entry - 0.35 * rDist);
-      const stage2LockTrig75Pct = roundP(isLong ? entry + 0.75 * targetDist : entry - 0.75 * targetDist);
-      const stage2LockStop070R = roundP(isLong ? entry + 0.7 * rDist : entry - 0.7 * rDist);
-      const fullTargetPrice = roundP(isLong ? entry + targetDist : entry - targetDist);
+      const hardStop100RPrice = useFrozenDemo
+        ? existingDemo.hardStop
+        : roundP(isLong ? entry - rDist : entry + rDist);
+      const scratch025RPrice = useFrozenDemo
+        ? existingDemo.scratch025R
+        : roundP(isLong ? entry - 0.25 * rDist : entry + 0.25 * rDist);
+      const stage1LockTrig50Pct = useFrozenDemo
+        ? existingDemo.stage1Trig
+        : roundP(isLong ? entry + 0.5 * targetDist : entry - 0.5 * targetDist);
+      const stage1LockStop035R = useFrozenDemo
+        ? existingDemo.stage1Stop
+        : roundP(isLong ? entry + 0.35 * rDist : entry - 0.35 * rDist);
+      const stage2LockTrig75Pct = useFrozenDemo
+        ? existingDemo.stage2Trig
+        : roundP(isLong ? entry + 0.75 * targetDist : entry - 0.75 * targetDist);
+      const stage2LockStop070R = useFrozenDemo
+        ? existingDemo.stage2Stop
+        : roundP(isLong ? entry + 0.7 * rDist : entry - 0.7 * rDist);
+      const fullTargetPrice = useFrozenDemo
+        ? existingDemo.target
+        : roundP(isLong ? entry + targetDist : entry - targetDist);
 
       const riskUsd = Number(((walletBalance * 6.5) / 100).toFixed(2));
-      const qty = Number((Math.min((riskUsd / rDist) * entry, walletBalance * 10) / entry).toFixed(selectedSymbol === 'BTCUSDT' ? 4 : 2));
+      const qty = Number((Math.min((riskUsd / rDist) * entry, walletBalance * 10) / entry).toFixed(4));
 
       copy[selectedSymbol] = {
         ...target,
@@ -212,7 +388,7 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
           stage2LockedProfitUsd: Number((0.7 * rDist * qty).toFixed(2)),
           fullTargetPrice,
           fullTargetProfitUsd: Number((targetDist * qty).toFixed(2)),
-          rrRatio: 1.65,
+          rrRatio: Number((targetDist / Math.max(1e-9, rDist)).toFixed(2)),
         },
         sniperChecks: [
           {
@@ -301,26 +477,68 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
       };
     }
     return copy;
-  }, [rawCoinStatuses, simulateSideDemo, selectedSymbol, walletBalance]);
+  }, [rawCoinStatuses, simulateSideDemo, selectedSymbol, walletBalance, trackedPositions]);
 
-  const [trackedPositions, setTrackedPositions] = useState<
-    Partial<Record<SymbolCode, TrackedV15Position>>
-  >(() => readStoredJson<Partial<Record<SymbolCode, TrackedV15Position>>>(STORAGE_KEY_TRACKED, {}));
-  const [closedByUserSymbols, setClosedByUserSymbols] = useState<Partial<Record<SymbolCode, string>>>(
-    () => readStoredJson<Partial<Record<SymbolCode, string>>>(STORAGE_KEY_CLOSED_BY_USER, {})
-  );
-
+  // Play chime alert & auto-dispatch Telegram alert when a live SIGNAL_READY setup triggers
   React.useEffect(() => {
-    writeStoredJson(STORAGE_KEY_TRACKED, trackedPositions);
-  }, [trackedPositions]);
+    if (simulateSideDemo) return;
+    let shouldPlayChime = false;
+    for (const sym of SYMBOLS) {
+      const st = rawCoinStatuses[sym];
+      if (!st || st.scannerState !== 'SIGNAL_READY') continue;
+      const setupKey = `${sym}-${st.closedBarIst}-${st.ladder.entry}`;
+      if (closedByUserSymbols[sym] === setupKey) continue;
 
-  React.useEffect(() => {
-    writeStoredJson(STORAGE_KEY_CLOSED_BY_USER, closedByUserSymbols);
-  }, [closedByUserSymbols]);
+      const isAlreadyTracked = trackedPositions[sym]?.setupKey === setupKey;
+      if (isAlreadyTracked) {
+        alertedSignalKeysRef.current.add(setupKey);
+      } else if (!alertedSignalKeysRef.current.has(setupKey)) {
+        alertedSignalKeysRef.current.add(setupKey);
+        shouldPlayChime = true;
+      }
 
-  React.useEffect(() => {
-    writeStoredJson(STORAGE_KEY_USER_CLOSED_TRADES, userClosedTrades);
-  }, [userClosedTrades]);
+      if (telegramEnabled && telegramConfigured && !sentTelegramKeysRef.current.has(setupKey)) {
+        persistTelegramSentKey(setupKey);
+        const lad = st.ladder;
+        void sendTelegramAlert({
+          eventType: 'SIGNAL_READY',
+          symbol: sym,
+          side: lad.side,
+          setupType: lad.setupType,
+          convictionGrade: lad.convictionGrade,
+          entry: lad.entry,
+          scratch025R: lad.scratch025RPrice,
+          hardStop: lad.hardStop100RPrice,
+          stage1Trig: lad.stage1LockTrig50Pct,
+          stage1Stop: lad.stage1LockStop035R,
+          stage2Trig: lad.stage2LockTrig75Pct,
+          stage2Stop: lad.stage2LockStop070R,
+          target: lad.fullTargetPrice,
+          quantity: lad.quantity,
+          leverageUsed: lad.leverageUsed,
+          riskUsd: lad.riskUsd,
+          passedChecks: st.passedChecksCount,
+          totalChecks: st.totalChecksCount,
+          closedBarIst: st.closedBarIst,
+          dedupeKey: setupKey,
+          isDemo: false,
+        });
+      }
+    }
+    if (shouldPlayChime && soundEnabled) {
+      playV15SignalChime();
+    }
+  }, [
+    rawCoinStatuses,
+    closedByUserSymbols,
+    trackedPositions,
+    soundEnabled,
+    simulateSideDemo,
+    telegramEnabled,
+    telegramConfigured,
+    persistTelegramSentKey,
+    sendTelegramAlert,
+  ]);
 
   // Automatically sync all SIGNAL_READY (7/7) setups from live 15m scanner into Active 24x7 Positions & Terminal Table
   React.useEffect(() => {
@@ -339,16 +557,36 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
         const existing = next[sym];
         // If existing slot was created from initial fallback seed before live Binance prices arrived (>4% price regime jump), clear it first
         const isStaleSeedRegime =
-          existing && Math.abs(existing.entry - st.livePrice) / Math.max(1e-9, st.livePrice) > 0.04;
+          existing &&
+          !existing.isDemo &&
+          Math.abs(existing.entry - st.livePrice) / Math.max(1e-9, st.livePrice) > 0.04;
+
+        // Preserve manually triggered Demo position levels; only rescale qty/riskUsd if walletBalance changed
+        if (existing?.isDemo) {
+          if (
+            simulateSideDemo === existing.side &&
+            sym === selectedSymbol &&
+            (Math.abs(existing.quantity - st.ladder.quantity) > 0.0001 ||
+              Math.abs(existing.riskUsd - st.ladder.riskUsd) > 0.01)
+          ) {
+            next[sym] = {
+              ...existing,
+              quantity: st.ladder.quantity,
+              riskUsd: st.ladder.riskUsd,
+            };
+            changed = true;
+          }
+          continue;
+        }
 
         if (st.scannerState === 'SIGNAL_READY') {
-          if (
-            !existing ||
-            isStaleSeedRegime ||
-            Math.abs(existing.entry - st.ladder.entry) > 0.0001 ||
-            existing.side !== st.ladder.side ||
-            Math.abs(existing.quantity - st.ladder.quantity) > 0.0001
-          ) {
+          const isSameSetup =
+            existing &&
+            !isStaleSeedRegime &&
+            existing.side === st.ladder.side &&
+            Math.abs(existing.entry - st.ladder.entry) <= 0.0001;
+
+          if (!isSameSetup) {
             next[sym] = {
               id: `LIVE-${sym}-${st.closedBarIst.replace(/[^0-9]/g, '')}`,
               symbol: sym,
@@ -365,6 +603,20 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
               quantity: st.ladder.quantity,
               riskUsd: st.ladder.riskUsd,
               openedAtIst: st.closedBarIst,
+              setupKey,
+            };
+            changed = true;
+          } else if (
+            Math.abs(existing.quantity - st.ladder.quantity) > 0.0001 ||
+            Math.abs(existing.riskUsd - st.ladder.riskUsd) > 0.01 ||
+            existing.setupKey !== setupKey
+          ) {
+            // Update position size when wallet balance changes without wiping id, openedAtIst, or trailing locks
+            next[sym] = {
+              ...existing,
+              quantity: st.ladder.quantity,
+              riskUsd: st.ladder.riskUsd,
+              setupKey,
             };
             changed = true;
           }
@@ -376,7 +628,7 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
 
       return changed ? next : prev;
     });
-  }, [allCoinStatuses, closedByUserSymbols]);
+  }, [allCoinStatuses, closedByUserSymbols, simulateSideDemo, selectedSymbol]);
 
   const activeCoin: V15CoinLiveStatus = allCoinStatuses[selectedSymbol];
   const priceDec = selectedSymbol === 'XRPUSDT' || selectedSymbol === 'SUIUSDT' ? 4 : 2;
@@ -430,9 +682,7 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
       const tp = roundP(isLong ? entry + targetDist : entry - targetDist);
       const riskUsd = Number(((walletBalance * 6.5) / 100).toFixed(2));
       const qty = Number(
-        (Math.min((riskUsd / rDist) * entry, walletBalance * 10) / entry).toFixed(
-          selectedSymbol === 'BTCUSDT' ? 4 : 2
-        )
+        (Math.min((riskUsd / rDist) * entry, walletBalance * 10) / entry).toFixed(4)
       );
       const nowIst = utcToIstString(new Date().toISOString());
 
@@ -440,7 +690,7 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
       setTrackedPositions((prev) => ({
         ...prev,
         [selectedSymbol]: {
-          id: `LIVE-${selectedSymbol}-${Date.now()}`,
+          id: `DEMO-${selectedSymbol}-${Date.now()}`,
           symbol: selectedSymbol,
           side,
           setupType: '1H_SR_EMA55',
@@ -455,14 +705,50 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
           quantity: qty,
           riskUsd,
           openedAtIst: nowIst,
+          isDemo: true,
         },
       }));
 
       setLastAlertMessage(
         `LIVE ${side} SIGNAL TRIGGERED: ${c.usdPair} ${side} (1H SR EMA55) — 7/7 Sniper Checks Passed! Entry $${entry.toFixed(d)} · Scratch -0.25R @ $${scratch.toFixed(d)} · Target $${tp.toFixed(d)} (Added to V15 Live Setups Table below)`
       );
+
+      if (telegramEnabled && telegramConfigured) {
+        const notional = qty * entry;
+        const lev = Number((notional / Math.max(1, walletBalance)).toFixed(2));
+        void sendTelegramAlert({
+          eventType: 'SIGNAL_READY',
+          symbol: selectedSymbol,
+          side,
+          setupType: '1H_SR_EMA55',
+          convictionGrade: 'A+ SNIPER (6.50% Risk)',
+          entry,
+          scratch025R: scratch,
+          hardStop,
+          stage1Trig,
+          stage1Stop,
+          stage2Trig,
+          stage2Stop,
+          target: tp,
+          quantity: qty,
+          leverageUsed: lev,
+          riskUsd,
+          passedChecks: 7,
+          totalChecks: 7,
+          closedBarIst: nowIst,
+          isDemo: true,
+        });
+      }
     },
-    [simulateSideDemo, rawCoinStatuses, selectedSymbol, walletBalance]
+    [
+      simulateSideDemo,
+      rawCoinStatuses,
+      selectedSymbol,
+      walletBalance,
+      telegramEnabled,
+      telegramConfigured,
+      sendTelegramAlert,
+    ]
   );
 
   const handleCopyTicket = () => {
@@ -490,6 +776,13 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
     }
     const lad = activeCoin.ladder;
     const nowIst = utcToIstString(new Date().toISOString());
+    const setupKey = `${selectedSymbol}-${activeCoin.closedBarIst}-${lad.entry}`;
+    setClosedByUserSymbols((prev) => {
+      if (!prev[selectedSymbol]) return prev;
+      const next = { ...prev };
+      delete next[selectedSymbol];
+      return next;
+    });
     setTrackedPositions((prev) => ({
       ...prev,
       [selectedSymbol]: {
@@ -508,6 +801,8 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
         quantity: lad.quantity,
         riskUsd: lad.riskUsd,
         openedAtIst: nowIst,
+        setupKey,
+        isDemo: Boolean(simulateSideDemo),
       },
     }));
   };
@@ -556,7 +851,7 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
       const diff = pos.side === 'LONG' ? curPrice - pos.entry : pos.entry - curPrice;
       const rDist = Math.max(Math.abs(pos.entry - pos.hardStop), 0.0001);
       rMult = Number((diff / rDist).toFixed(2));
-      status = diff >= 0 ? 'STAGE1_LOCK_035R' : 'SCRATCH_025R';
+      status = 'MANUAL_CLOSE';
       statusLabel = diff >= 0 ? `Closed at Market (+${rMult}R)` : `Closed at Market (${rMult}R)`;
     }
 
@@ -588,7 +883,7 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
 
     setClosedByUserSymbols((prev) => ({
       ...prev,
-      [sym]: `${sym}-${pos.openedAtIst}-${pos.entry}`,
+      [sym]: pos.setupKey ?? `${sym}-${pos.openedAtIst}-${pos.entry}`,
     }));
     setUserClosedTrades((prev) => [closedRecord, ...prev]);
     setTrackedPositions((prev) => {
@@ -596,7 +891,25 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
       delete next[sym];
       return next;
     });
-  }, [trackedPositions, livePrices]);
+
+    if (telegramEnabled && telegramConfigured) {
+      void sendTelegramAlert({
+        eventType: 'TRADE_CLOSED',
+        symbol: pos.symbol,
+        side: pos.side,
+        setupType: pos.setupType,
+        entry: pos.entry,
+        hardStop: pos.hardStop,
+        target: pos.target,
+        exitPrice,
+        exitReason: statusLabel,
+        pnlUsd,
+        closedBarIst: closedIst,
+        dedupeKey: `CLOSE-${pos.id}-${closeType}`,
+        isDemo: Boolean(pos.isDemo),
+      });
+    }
+  }, [trackedPositions, livePrices, telegramEnabled, telegramConfigured, sendTelegramAlert]);
 
   // Auto-arm Stage-1/Stage-2 locks and auto-close tracked positions on TP / Locked SL / Hard SL hit
   React.useEffect(() => {
@@ -689,9 +1002,11 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
       const rSign = rMult >= 0 ? `+${rMult.toFixed(2)}R` : `${rMult.toFixed(2)}R`;
 
       const hitStage2 =
-        pos.side === 'LONG' ? cur >= pos.stage2Trig : cur <= pos.stage2Trig;
+        Boolean(pos.stage2Armed) ||
+        (pos.side === 'LONG' ? cur >= pos.stage2Trig : cur <= pos.stage2Trig);
       const hitStage1 =
-        pos.side === 'LONG' ? cur >= pos.stage1Trig : cur <= pos.stage1Trig;
+        Boolean(pos.stage1Armed) ||
+        (pos.side === 'LONG' ? cur >= pos.stage1Trig : cur <= pos.stage1Trig);
 
       const liveStatusBadge = hitStage2
         ? `LIVE · +0.70R LOCK (${rSign})`
@@ -773,6 +1088,7 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
       'V15 Status',
       'Net PnL (USD)',
     ];
+    const csvCell = (val: unknown) => `"${String(val).replace(/"/g, '""')}"`;
     const lines = v15TerminalRows.map((r) =>
       [
         r.entryTimeIst,
@@ -789,9 +1105,11 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
         r.closedOrLivePrice,
         r.v15StatusBadge,
         r.v15PnlUsd,
-      ].join(',')
+      ]
+        .map(csvCell)
+        .join(',')
     );
-    const csv = [headers.join(','), ...lines].join('\n');
+    const csv = [headers.map(csvCell).join(','), ...lines].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -803,6 +1121,45 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
 
   return (
     <div className="space-y-6 pb-12">
+      {/* TELEGRAM BOT STATUS / TEST FEEDBACK BANNER */}
+      {telegramFeedback && (
+        <section
+          className={`border rounded-xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+            telegramFeedback.ok
+              ? 'border-sky-500/60 bg-sky-950/25'
+              : 'border-amber-500/60 bg-amber-950/25'
+          }`}
+        >
+          <div className="flex items-start sm:items-center gap-3">
+            <Send
+              className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
+                telegramFeedback.ok ? 'text-sky-400' : 'text-amber-400'
+              }`}
+            />
+            <div>
+              <div
+                className={`text-xs font-mono font-bold ${
+                  telegramFeedback.ok ? 'text-sky-300' : 'text-amber-300'
+                }`}
+              >
+                {telegramFeedback.ok
+                  ? 'TELEGRAM BOT CONNECTED · LIVE ALERTS ACTIVE'
+                  : 'TELEGRAM BOT SETUP REQUIRED'}
+              </div>
+              <div className="text-xs text-slate-200 mt-0.5">{telegramFeedback.text}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss Telegram status banner"
+            onClick={() => setTelegramFeedback(null)}
+            className="p-1.5 rounded-lg bg-slate-900/80 hover:bg-slate-800 text-slate-300 border border-slate-700 shrink-0 self-end sm:self-center cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </section>
+      )}
+
       {/* LIVE SIGNAL TRIGGER BANNER (SHOWS WHEN ANY COIN HITS 6/7 OR 7/7 READY OR DEMO TRIGGERED) */}
       {(readyCoinsList.length > 0 || lastAlertMessage) && (
         <section className="border border-emerald-500/60 rounded-xl bg-emerald-950/25 px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -814,7 +1171,7 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
               </div>
               <div className="text-xs text-slate-200 mt-0.5">
                 {lastAlertMessage ??
-                  `${readyCoinsList.map((c) => `${c.usdPair} ${c.side} (${c.passedChecksCount}/7)`).join(', ')} — Live PnL: ${terminalSummary.liveUnrealizedPnl >= 0 ? `+$${fmtUsd2(terminalSummary.liveUnrealizedPnl)}` : `-$${fmtUsd2(Math.abs(terminalSummary.liveUnrealizedPnl))}`} · Total Net PnL: +$${fmtUsd2(terminalSummary.totalPnl)}`}
+                  `${readyCoinsList.map((c) => `${c.usdPair} ${c.side} (${c.passedChecksCount}/7)`).join(', ')} — Live PnL: ${terminalSummary.liveUnrealizedPnl >= 0 ? `+$${fmtUsd2(terminalSummary.liveUnrealizedPnl)}` : `-$${fmtUsd2(Math.abs(terminalSummary.liveUnrealizedPnl))}`} · Total Net PnL: ${terminalSummary.totalPnl >= 0 ? `+$${fmtUsd2(terminalSummary.totalPnl)}` : `-$${fmtUsd2(Math.abs(terminalSummary.totalPnl))}`}`}
               </div>
             </div>
           </div>
@@ -890,6 +1247,33 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
                 <VolumeX className="w-3.5 h-3.5 text-slate-500" />
               )}
               Sound: {soundEnabled ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTelegramEnabled((prev) => !prev)}
+              title="Auto-send Telegram Bot alerts when a live 7/7 setup triggers or closes"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                telegramEnabled
+                  ? telegramConfigured
+                    ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                    : 'bg-amber-500/10 border-amber-500/40 text-amber-300'
+                  : 'bg-[#070A10] border-slate-800 text-slate-400'
+              }`}
+            >
+              <Send className="w-3.5 h-3.5" />
+              Telegram: {telegramEnabled ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleTestTelegram()}
+              disabled={telegramTesting}
+              title="Send a test alert to your configured Telegram Bot"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#101726] hover:bg-slate-800 text-sky-300 border border-sky-500/30 transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {telegramTesting ? 'Sending...' : 'Test Telegram'}
             </button>
 
             <button
@@ -1594,8 +1978,14 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
           </div>
           <div className="p-2.5 rounded-lg bg-[#070A10] border border-slate-800/80">
             <span className="text-slate-400 block font-sans text-[11px]">V15 Net Realized + Live PnL</span>
-            <span className="text-sm font-bold text-emerald-400">
-              +${fmtUsd2(terminalSummary.totalPnl)}
+            <span
+              className={`text-sm font-bold ${
+                terminalSummary.totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {terminalSummary.totalPnl >= 0
+                ? `+$${fmtUsd2(terminalSummary.totalPnl)}`
+                : `-$${fmtUsd2(Math.abs(terminalSummary.totalPnl))}`}
             </span>
           </div>
         </div>
@@ -1696,7 +2086,11 @@ export const V15LiveScannerTerminal: React.FC<V15LiveScannerTerminalProps> = ({
                               ? 'text-cyan-300'
                               : row.v15Status === 'SCRATCH_025R'
                                 ? 'text-amber-300'
-                                : 'text-slate-400'
+                                : row.v15Status === 'MANUAL_CLOSE'
+                                  ? isPositive
+                                    ? 'text-emerald-300'
+                                    : 'text-rose-300'
+                                  : 'text-slate-400'
                         }`}
                       >
                         {row.v15StatusBadge}

@@ -7,6 +7,7 @@ import {
   Award,
   Activity,
   Wifi,
+  Download,
 } from 'lucide-react';
 import {
   SYMBOLS,
@@ -69,9 +70,15 @@ export default function App() {
   const [lastWsTickIst, setLastWsTickIst] = useState<string>(() => utcToIstString(Date.now(), true));
   const wsConnectedRef = useRef<boolean>(false);
   const isSyncingRef = useRef<boolean>(false);
+  const pendingCloseSyncRef = useRef<boolean>(false);
 
-  const syncMarketKlines = useCallback(async (silent = false) => {
-    if (isSyncingRef.current) return;
+  const syncMarketKlines = useCallback(async (silent = false, forceAfterInFlight = false) => {
+    if (isSyncingRef.current) {
+      if (forceAfterInFlight) {
+        pendingCloseSyncRef.current = true;
+      }
+      return;
+    }
     isSyncingRef.current = true;
     if (!silent) setIsSyncing(true);
     try {
@@ -100,6 +107,10 @@ export default function App() {
     } finally {
       isSyncingRef.current = false;
       if (!silent) setIsSyncing(false);
+      if (pendingCloseSyncRef.current) {
+        pendingCloseSyncRef.current = false;
+        void syncMarketKlines(true, false);
+      }
     }
   }, []);
 
@@ -170,7 +181,7 @@ export default function App() {
 
             // If 15m candle closed on WebSocket (k.x === true), re-sync klines & indicators immediately
             if (data.k?.x === true) {
-              syncMarketKlines(true);
+              syncMarketKlines(true, true);
             }
           } catch {
             // Ignore malformed WS frame
@@ -325,8 +336,17 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Zone 3: Sync Action */}
+        {/* Zone 3: Sync & Code ZIP Download */}
         <div className="flex items-center gap-2 shrink-0">
+          <a
+            href="/v15-full-code.zip"
+            download="v15-full-code.zip"
+            title="Download Full Source Code (.zip)"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Code ZIP
+          </a>
           <button
             type="button"
             onClick={() => syncMarketKlines(false)}

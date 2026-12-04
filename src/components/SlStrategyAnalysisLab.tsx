@@ -238,16 +238,20 @@ export const SlStrategyAnalysisLab: React.FC<SlStrategyAnalysisLabProps> = ({
       a.entryMetrics.ema200,
       a.setup.pnlUsd.toFixed(2),
     ]);
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const csvCell = (val: unknown) => `"${String(val).replace(/"/g, '""')}"`;
+    const csvContent = [
+      headers.map(csvCell).join(','),
+      ...rows.map((r) => r.map(csvCell).join(',')),
+    ].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', 'v1_turbo_all_28_indicators_sl_entry_to_exit.csv');
+    link.href = url;
+    link.download = 'v1_turbo_all_28_indicators_sl_entry_to_exit.csv';
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   return (

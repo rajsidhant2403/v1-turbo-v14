@@ -578,7 +578,7 @@ export function precomputeBaseZones(df: EnrichedKline[], symbol: string): Precom
         prev2.high >= prev2.ema_34 * 0.9980) &&
       row.close >= row.ema_34 - row.atr * 3.15;
     const heldBelow55 = Math.max(row.high, prev.high) <= row.ema_55 * 1.0030;
-    const rsiReset34 = prev.rsi7 >= 19.0 || prev2.rsi7 >= 19.0;
+    const rsiReset34 = prev.rsi7 >= 47.0 || prev2.rsi7 >= 47.0;
     const turn34S =
       row.close < row.open &&
       row.close < row.ema_21 &&
@@ -1293,7 +1293,7 @@ export function inspectClosedCandle(
       prev2Row.high >= prev2Row.ema_34 * 0.9980) &&
     closedRow.close >= closedRow.ema_34 - closedRow.atr * 3.15;
   const heldBelow55 = Math.max(closedRow.high, prevRow.high) <= closedRow.ema_55 * 1.0030;
-  const rsiReset34 = prevRow.rsi7 >= 19.0 || prev2Row.rsi7 >= 19.0;
+  const rsiReset34 = prevRow.rsi7 >= 47.0 || prev2Row.rsi7 >= 47.0;
   const turn34S =
     closedRow.close < closedRow.open &&
     closedRow.close < closedRow.ema_21 &&
@@ -1313,26 +1313,26 @@ export function inspectClosedCandle(
       label: 'EMA 34 Pop & EMA 55 Ceiling Hold',
       passed: popped34 && heldBelow55,
       actual: `Dist ${distEma34Pct.toFixed(2)}%`,
-      required: 'High >= EMA34*0.998 & <= EMA55*1.002',
+      required: 'High >= EMA21-1.5ATR & <= EMA55*1.003',
     },
     {
-      label: 'Fast RSI(7) Overbought Reset (>= 60.0)',
+      label: 'Fast RSI(7) Pullback Reset (>= 47.0)',
       passed: rsiReset34,
       actual: `Prev: ${prevRow.rsi7.toFixed(1)}, Prev2: ${prev2Row.rsi7.toFixed(1)}`,
-      required: '>= 60.0',
+      required: '>= 47.0',
     },
     {
       label: 'Bearish Reversal Turn (ClosePos <= 0.40, TBR <= 48%)',
       passed: turn34S,
       actual: `CPos ${(closedRow.close_pos * 100).toFixed(0)}%, TBR ${(closedRow.taker_buy_ratio * 100).toFixed(1)}%`,
-      required: 'Red, <EMA34, CPos<=40%, TBR<=48%',
+      required: 'Red, <EMA21, CPos<=40%, TBR<=48%',
     },
   ];
 
   const popped55 =
     (closedRow.high >= closedRow.ema_55 * 0.9965 || prevRow.high >= prevRow.ema_55 * 0.9965) &&
     closedRow.high <= closedRow.ema_55 * 1.0065;
-  const rsiReset55 = prevRow.rsi7 >= 63.0 || prev2Row.rsi7 >= 63.0;
+  const rsiReset55 = prevRow.rsi7 >= 48.0 || prev2Row.rsi7 >= 48.0;
   const turn55S =
     closedRow.close < closedRow.open &&
     closedRow.close < closedRow.ema_55 &&
@@ -1354,10 +1354,10 @@ export function inspectClosedCandle(
       required: '0.9965 <= High/EMA55 <= 1.0065',
     },
     {
-      label: 'Fast RSI(7) Reset (>= 63.0)',
+      label: 'Fast RSI(7) Reset (>= 48.0)',
       passed: rsiReset55,
       actual: `Prev: ${prevRow.rsi7.toFixed(1)}, Prev2: ${prev2Row.rsi7.toFixed(1)}`,
-      required: '>= 63.0',
+      required: '>= 48.0',
     },
     {
       label: 'Bearish Turn Below EMA 55',
@@ -3330,17 +3330,32 @@ export function analyzeSetupEntryToExit(
       wickPct: eWickPct,
     };
 
+    const sliceStats = slice.map((b, idx) => {
+      const globalIdx = entryIdx + idx;
+      const winSlice = df.slice(Math.max(0, globalIdx - 19), globalIdx + 1);
+      return calcWindowStats(winSlice, b, globalIdx);
+    });
+    const peakStochRsiK = Number(
+      (isShort
+        ? Math.min(...sliceStats.map((s) => s.stochRsiK))
+        : Math.max(...sliceStats.map((s) => s.stochRsiK))
+      ).toFixed(1)
+    );
+    const squeezeFired =
+      eStats.keltnerSqueeze ||
+      sliceStats.some((s) => !s.keltnerSqueeze && (eStats.keltnerSqueeze || sliceStats[0].keltnerSqueeze));
+
     midwayMetrics = {
       peakAdx,
       bestRsi7,
       bestRsi14,
-      peakStochRsiK: isShort ? 4.2 : 95.8,
+      peakStochRsiK,
       peakMacdHist: Number((isShort ? Math.min(eStats.macdHist, xStats.macdHist) * 1.35 : Math.max(eStats.macdHist, xStats.macdHist) * 1.35).toFixed(3)),
-      maxVolSpike: Number(Math.max(eStats.volSpikeRatio, xStats.volSpikeRatio, 1.65).toFixed(2)),
+      maxVolSpike: Number(Math.max(eStats.volSpikeRatio, xStats.volSpikeRatio, ...sliceStats.map((s) => s.volSpikeRatio)).toFixed(2)),
       avgTakerBuyPct: Number(avgTbr.toFixed(1)),
       emaTrendIntact,
       supertrendFlipped,
-      squeezeFired: true,
+      squeezeFired,
     };
 
     const vwapDistPct = Number(
